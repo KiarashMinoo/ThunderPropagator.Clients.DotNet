@@ -161,6 +161,10 @@ dotnet add package ThunderPropagator.Clients.DotNet
 
 Alternatively, you can install the packages via the NuGet Package Manager in Visual Studio.
 
+## Author
+
+Built by [Ahmad Kiarash Minoo](https://kiarashminoo.com/). Read the [ThunderPropagator overview](https://kiarashminoo.com/projects/thunderpropagator/).
+
 ## License
 This project is licensed under the **MIT License**.
 
