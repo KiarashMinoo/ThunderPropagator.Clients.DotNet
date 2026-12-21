@@ -79,6 +79,10 @@ namespace ThunderPropagator.Clients.DotNet.Connections.Quic
             outgoingStream.CompleteWrites();
         }
 
-        protected override async ValueTask DisposeManagedResourcesAsync() => await Guard.Against.Null(_connection, nameof(QuicConnection)).DisposeAsync();
+        protected override async ValueTask DisposeManagedResourcesAsync()
+        {
+            await base.DisposeManagedResourcesAsync();
+            await Guard.Against.Null(_connection, nameof(QuicConnection)).DisposeAsync();
+        }
     }
 }

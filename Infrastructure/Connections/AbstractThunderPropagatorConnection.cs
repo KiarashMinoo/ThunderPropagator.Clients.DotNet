@@ -20,7 +20,9 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
     {
         private bool _gotConnectionInfo;
         private ThunderPropagatorConnectionState _connectionState = ThunderPropagatorConnectionState.Ready;
+        private readonly object _receivingGate = new();
         private CancellationTokenSource? _receivingCancellationTokenSource;
+        private Task? _receiveLoopTask;
         private readonly SemaphoreSlim _semaphoreSlim = new(1, 1);
 
         protected ILogger Logger { get; }
@@ -90,51 +92,66 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
                     cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(20));
                     await InternalConnectAsync(cancellationTokenSource.Token);
 
-                    _ = Task
-                        .Run(async () =>
+                    Task receiveLoopTask = Task.Run(async () =>
+                    {
+                        while (ConnectionState is ThunderPropagatorConnectionState.Connecting or ThunderPropagatorConnectionState.Open or ThunderPropagatorConnectionState.HasError)
                         {
-                            while (ConnectionState is ThunderPropagatorConnectionState.Connecting or ThunderPropagatorConnectionState.Open or ThunderPropagatorConnectionState.HasError)
+                            CancellationTokenSource receivingCancellationTokenSource;
+                            lock (_receivingGate)
                             {
-                                _receivingCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                                _receivingCancellationTokenSource.CancelAfter(TimeSpan.FromHours(24));
+                                if (ConnectionState is ThunderPropagatorConnectionState.Closing or ThunderPropagatorConnectionState.Closed)
+                                    break;
 
-                                try
-                                {
-                                    var message = await ReceiveAsync(_receivingCancellationTokenSource.Token);
-
-                                    if (ConnectionState is ThunderPropagatorConnectionState.Connecting)
-                                        ConnectionState = ThunderPropagatorConnectionState.Open;
-
-                                    StringBuilder stringBuilder = new(message.Trim());
-                                    stringBuilder.Replace("\0", string.Empty);
-
-                                    await OnMessageReceived(stringBuilder.ToString().Trim(), _receivingCancellationTokenSource.Token);
-
-                                    manualResetEvent.Set();
-                                }
-                                catch (Exception exception)
-                                {
-                                    ConnectionState = ThunderPropagatorConnectionState.HasError;
-                                    Logger.Log(LogLevel.Error, exception, null);
-                                    await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken: CancellationToken.None);
-                                }
-                                finally
-                                {
-                                    _receivingCancellationTokenSource.Dispose();
-                                }
+                                receivingCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                                receivingCancellationTokenSource.CancelAfter(TimeSpan.FromHours(24));
+                                _receivingCancellationTokenSource = receivingCancellationTokenSource;
                             }
-                        }, CancellationToken.None)
-                        .ContinueWith(async task =>
-                        {
+
                             try
                             {
-                                await task;
+                                var message = await ReceiveAsync(receivingCancellationTokenSource.Token);
+
+                                if (ConnectionState is ThunderPropagatorConnectionState.Connecting)
+                                    ConnectionState = ThunderPropagatorConnectionState.Open;
+
+                                StringBuilder stringBuilder = new(message.Trim());
+                                stringBuilder.Replace("\0", string.Empty);
+
+                                await OnMessageReceived(stringBuilder.ToString().Trim(), receivingCancellationTokenSource.Token);
+
+                                manualResetEvent.Set();
+                            }
+                            catch (OperationCanceledException) when (ConnectionState is ThunderPropagatorConnectionState.Closing or ThunderPropagatorConnectionState.Closed)
+                            {
+                                break;
+                            }
+                            catch (Exception exception)
+                            {
+                                if (ConnectionState is ThunderPropagatorConnectionState.Closing or ThunderPropagatorConnectionState.Closed)
+                                    break;
+
+                                ConnectionState = ThunderPropagatorConnectionState.HasError;
+                                Logger.Log(LogLevel.Error, exception, null);
+                                await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken: CancellationToken.None);
                             }
                             finally
                             {
-                                task.Dispose();
+                                bool ownsCancellationTokenSource;
+                                lock (_receivingGate)
+                                {
+                                    ownsCancellationTokenSource = ReferenceEquals(_receivingCancellationTokenSource, receivingCancellationTokenSource);
+                                    if (ownsCancellationTokenSource)
+                                        _receivingCancellationTokenSource = null;
+                                }
+
+                                if (ownsCancellationTokenSource)
+                                    receivingCancellationTokenSource.Dispose();
                             }
-                        }, CancellationToken.None);
+                        }
+                    }, CancellationToken.None);
+
+                    lock (_receivingGate)
+                        _receiveLoopTask = receiveLoopTask;
 
                     manualResetEvent.WaitOne();
                 }
@@ -151,6 +168,65 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
             }
         }
 
+        private async Task StopReceivingAsync(CancellationToken cancellationToken = default)
+        {
+            CancellationTokenSource? receivingCancellationTokenSource;
+            Task? receiveLoopTask;
+            lock (_receivingGate)
+            {
+                receivingCancellationTokenSource = _receivingCancellationTokenSource;
+                _receivingCancellationTokenSource = null;
+                receiveLoopTask = _receiveLoopTask;
+                _receiveLoopTask = null;
+            }
+
+            if (receivingCancellationTokenSource is not null)
+            {
+                try
+                {
+                    await receivingCancellationTokenSource.CancelAsync().ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException)
+                {
+                    // The receive loop already disposed this source.
+                }
+            }
+
+            if (receiveLoopTask is not null)
+            {
+                try
+                {
+                    await receiveLoopTask.WaitAsync(TimeSpan.FromSeconds(20), cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                }
+            }
+
+            receivingCancellationTokenSource?.Dispose();
+        }
+
+        protected override void DisposeManagedResources()
+        {
+            if (ConnectionState is not ThunderPropagatorConnectionState.Closed)
+                ConnectionState = ThunderPropagatorConnectionState.Closing;
+
+            StopReceivingAsync().GetAwaiter().GetResult();
+            ConnectionState = ThunderPropagatorConnectionState.Closed;
+        }
+
+        protected override async ValueTask DisposeManagedResourcesAsync()
+        {
+            if (ConnectionState is not ThunderPropagatorConnectionState.Closed)
+                ConnectionState = ThunderPropagatorConnectionState.Closing;
+
+            await StopReceivingAsync().ConfigureAwait(false);
+            ConnectionState = ThunderPropagatorConnectionState.Closed;
+        }
+
         protected abstract Task InternalConnectAsync(CancellationToken cancellationToken = default);
 
         async Task IThunderPropagatorConnection.DisconnectAsync(CancellationToken cancellationToken)
@@ -159,8 +235,7 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
             {
                 ConnectionState = ThunderPropagatorConnectionState.Closing;
 
-                if (_receivingCancellationTokenSource is not null)
-                    await _receivingCancellationTokenSource.CancelAsync();
+                await StopReceivingAsync(cancellationToken).ConfigureAwait(false);
 
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(20));
