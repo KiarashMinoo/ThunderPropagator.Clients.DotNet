@@ -125,6 +125,8 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
                             }
                             catch (OperationCanceledException) when (ConnectionState is ThunderPropagatorConnectionState.Closing or ThunderPropagatorConnectionState.Closed || cancellationToken.IsCancellationRequested)
                             {
+                                if (ConnectionState is not (ThunderPropagatorConnectionState.Closing or ThunderPropagatorConnectionState.Closed))
+                                    ConnectionState = ThunderPropagatorConnectionState.HasError;
                                 break;
                             }
                             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -150,16 +152,13 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
                             }
                             finally
                             {
-                                bool ownsCancellationTokenSource;
                                 lock (_receivingGate)
                                 {
-                                    ownsCancellationTokenSource = ReferenceEquals(_receivingCancellationTokenSource, receivingCancellationTokenSource);
-                                    if (ownsCancellationTokenSource)
+                                    if (ReferenceEquals(_receivingCancellationTokenSource, receivingCancellationTokenSource))
                                         _receivingCancellationTokenSource = null;
                                 }
 
-                                if (ownsCancellationTokenSource)
-                                    receivingCancellationTokenSource.Dispose();
+                                receivingCancellationTokenSource.Dispose();
                             }
                         }
                     }, CancellationToken.None);
@@ -208,8 +207,10 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
 
             // A message callback runs on the receive loop task. Awaiting that task
             // from the callback's own Disconnect/Dispose path would deadlock, so
-            // only signal cancellation and let the callback return.
-            if (receiveLoopTask is not null && !ReferenceEquals(_currentReceiveLoopOwner.Value, this))
+            // only signal cancellation and let the callback return; the loop then
+            // disposes its cancellation source when it unwinds.
+            bool isReceiveLoopThread = ReferenceEquals(_currentReceiveLoopOwner.Value, this);
+            if (receiveLoopTask is not null && !isReceiveLoopThread)
             {
                 try
                 {
@@ -223,7 +224,8 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
                 }
             }
 
-            receivingCancellationTokenSource?.Dispose();
+            if (!isReceiveLoopThread)
+                receivingCancellationTokenSource?.Dispose();
         }
 
         protected override void DisposeManagedResources()

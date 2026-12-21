@@ -186,6 +186,51 @@ namespace ThunderPropagator.UnitTests.Infrastructure.Connections
         }
 
         [Fact]
+        public async Task Dispose_from_open_state_handler_does_not_deadlock_connect()
+        {
+            RecordingLoggerProvider logs = new();
+            TestConnection connection = new(logs);
+            IThunderPropagatorConnection api = connection;
+            bool disposed = false;
+            connection.ConnectionStateChanged += (_, state, _) =>
+            {
+                if (state == ThunderPropagatorConnectionState.Open)
+                {
+                    disposed = true;
+                    connection.Dispose();
+                }
+            };
+
+            await api.ConnectAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(disposed);
+            Assert.Equal(ThunderPropagatorConnectionState.Closed, api.ConnectionState);
+            Assert.Empty(logs.Logger.Errors);
+        }
+
+        [Fact]
+        public async Task Cancelling_connect_token_after_open_moves_out_of_open()
+        {
+            RecordingLoggerProvider logs = new();
+            TestConnection connection = new(logs);
+            IThunderPropagatorConnection api = connection;
+            using CancellationTokenSource connectToken = new();
+
+            await api.ConnectAsync(connectToken.Token);
+            for (int i = 0; i < 100 && connection.ReceiveCalls < 2; i++)
+                await Task.Delay(TimeSpan.FromMilliseconds(10));
+            Assert.Equal(ThunderPropagatorConnectionState.Open, api.ConnectionState);
+
+            connectToken.Cancel();
+            for (int i = 0; i < 100 && api.ConnectionState == ThunderPropagatorConnectionState.Open; i++)
+                await Task.Delay(TimeSpan.FromMilliseconds(10));
+
+            Assert.NotEqual(ThunderPropagatorConnectionState.Open, api.ConnectionState);
+            await api.DisposeAsync();
+            Assert.Equal(ThunderPropagatorConnectionState.Closed, api.ConnectionState);
+        }
+
+        [Fact]
         public async Task DisposeAsync_cancels_the_receive_loop_before_disposing_its_token_source()
         {
             RecordingLoggerProvider logs = new();
