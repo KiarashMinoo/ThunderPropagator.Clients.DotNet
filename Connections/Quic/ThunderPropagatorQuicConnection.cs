@@ -60,7 +60,7 @@ namespace ThunderPropagator.Clients.DotNet.Connections.Quic
                 bytes.AddRange(buffer);
             }
 
-            await inboundStream.WritesClosed;
+            await inboundStream.WritesClosed.WaitAsync(cancellationToken).ConfigureAwait(false);
 
             return Convert();
 

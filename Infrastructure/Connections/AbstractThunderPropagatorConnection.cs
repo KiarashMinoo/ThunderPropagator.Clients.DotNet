@@ -123,9 +123,14 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
 
                                 manualResetEvent.Set();
                             }
-                            catch (OperationCanceledException) when (ConnectionState is ThunderPropagatorConnectionState.Closing or ThunderPropagatorConnectionState.Closed)
+                            catch (OperationCanceledException) when (ConnectionState is ThunderPropagatorConnectionState.Closing or ThunderPropagatorConnectionState.Closed || cancellationToken.IsCancellationRequested)
                             {
                                 break;
+                            }
+                            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                            {
+                                // The per-read timeout expired while the connection is still open.
+                                // Retry with a fresh receive token instead of treating it as shutdown.
                             }
                             catch (Exception exception)
                             {

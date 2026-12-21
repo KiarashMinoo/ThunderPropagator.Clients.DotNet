@@ -54,6 +54,8 @@ namespace ThunderPropagator.UnitTests.Infrastructure.Connections
 
             public bool ThrowOnSubsequentReceive { get; set; }
 
+            public bool TimeoutOnSecondReceive { get; set; }
+
             public Func<string, CancellationToken, Task>? OnMessage { get; set; }
 
             protected override Task InternalConnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -71,10 +73,13 @@ namespace ThunderPropagator.UnitTests.Infrastructure.Connections
                 if (call == 1)
                     return "welcome";
 
+                if (TimeoutOnSecondReceive && call == 2)
+                    throw new OperationCanceledException("receive timeout");
+
                 if (ThrowOnSubsequentReceive)
                     throw new InvalidOperationException("receive failed");
 
-                if (call == 2 && SecondMessage is not null)
+                if ((call == 2 || (TimeoutOnSecondReceive && call == 3)) && SecondMessage is not null)
                     return SecondMessage;
 
                 await Task.Delay(Timeout.Infinite, cancellationToken);
@@ -125,6 +130,36 @@ namespace ThunderPropagator.UnitTests.Infrastructure.Connections
             for (int i = 0; i < 300 && api.ConnectionState != ThunderPropagatorConnectionState.Closed; i++)
                 await Task.Delay(TimeSpan.FromMilliseconds(10));
 
+            Assert.Equal(ThunderPropagatorConnectionState.Closed, api.ConnectionState);
+        }
+
+        [Fact]
+        public async Task Receive_timeout_retries_with_a_fresh_receive_token()
+        {
+            RecordingLoggerProvider logs = new();
+            TestConnection connection = new(logs)
+            {
+                TimeoutOnSecondReceive = true,
+                SecondMessage = "hello"
+            };
+            IThunderPropagatorConnection api = connection;
+            bool received = false;
+            connection.OnMessage = (message, _) =>
+            {
+                if (message == "hello")
+                    received = true;
+                return Task.CompletedTask;
+            };
+
+            await api.ConnectAsync();
+            for (int i = 0; i < 300 && !received; i++)
+                await Task.Delay(TimeSpan.FromMilliseconds(10));
+
+            Assert.True(received, "receive loop should retry after the per-read timeout");
+            Assert.True(connection.ReceiveCalls >= 3);
+            Assert.Empty(logs.Logger.Errors);
+
+            await api.DisconnectAsync();
             Assert.Equal(ThunderPropagatorConnectionState.Closed, api.ConnectionState);
         }
 
