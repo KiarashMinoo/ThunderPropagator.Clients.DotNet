@@ -20,6 +20,7 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
     {
         private bool _gotConnectionInfo;
         private ThunderPropagatorConnectionState _connectionState = ThunderPropagatorConnectionState.Ready;
+        private static readonly AsyncLocal<object?> _currentReceiveLoopOwner = new();
         private readonly object _receivingGate = new();
         private CancellationTokenSource? _receivingCancellationTokenSource;
         private Task? _receiveLoopTask;
@@ -94,6 +95,7 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
 
                     Task receiveLoopTask = Task.Run(async () =>
                     {
+                        _currentReceiveLoopOwner.Value = this;
                         while (ConnectionState is ThunderPropagatorConnectionState.Connecting or ThunderPropagatorConnectionState.Open or ThunderPropagatorConnectionState.HasError)
                         {
                             CancellationTokenSource receivingCancellationTokenSource;
@@ -132,7 +134,14 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
 
                                 ConnectionState = ThunderPropagatorConnectionState.HasError;
                                 Logger.Log(LogLevel.Error, exception, null);
-                                await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken: CancellationToken.None);
+                                try
+                                {
+                                    await Task.Delay(TimeSpan.FromSeconds(10), receivingCancellationTokenSource.Token).ConfigureAwait(false);
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    break;
+                                }
                             }
                             finally
                             {
@@ -192,7 +201,10 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
                 }
             }
 
-            if (receiveLoopTask is not null)
+            // A message callback runs on the receive loop task. Awaiting that task
+            // from the callback's own Disconnect/Dispose path would deadlock, so
+            // only signal cancellation and let the callback return.
+            if (receiveLoopTask is not null && !ReferenceEquals(_currentReceiveLoopOwner.Value, this))
             {
                 try
                 {

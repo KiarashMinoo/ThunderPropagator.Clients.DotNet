@@ -50,18 +50,32 @@ namespace ThunderPropagator.UnitTests.Infrastructure.Connections
 
             public int ReceiveCalls => Volatile.Read(ref _receiveCalls);
 
+            public string? SecondMessage { get; set; }
+
+            public bool ThrowOnSubsequentReceive { get; set; }
+
+            public Func<string, CancellationToken, Task>? OnMessage { get; set; }
+
             protected override Task InternalConnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 
             protected override Task InternalDisconnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 
             protected override Task InternalSendAsync(string message, CancellationToken cancellationToken) => Task.CompletedTask;
 
-            protected override Task OnMessageReceived(string message, CancellationToken cancellationToken = default) => Task.CompletedTask;
+            protected override Task OnMessageReceived(string message, CancellationToken cancellationToken = default) =>
+                OnMessage is null ? Task.CompletedTask : OnMessage(message, cancellationToken);
 
             protected override async ValueTask<string> ReceiveAsync(CancellationToken cancellationToken = default)
             {
-                if (Interlocked.Increment(ref _receiveCalls) == 1)
+                int call = Interlocked.Increment(ref _receiveCalls);
+                if (call == 1)
                     return "welcome";
+
+                if (ThrowOnSubsequentReceive)
+                    throw new InvalidOperationException("receive failed");
+
+                if (call == 2 && SecondMessage is not null)
+                    return SecondMessage;
 
                 await Task.Delay(Timeout.Infinite, cancellationToken);
                 return "";
@@ -94,6 +108,46 @@ namespace ThunderPropagator.UnitTests.Infrastructure.Connections
             Assert.Equal(ThunderPropagatorConnectionState.Closed, api.ConnectionState);
             Assert.Equal(receiveCallsBefore, connection.ReceiveCalls);
             Assert.Empty(logs.Logger.Errors);
+        }
+
+        [Fact]
+        public async Task Disconnect_from_message_callback_does_not_wait_for_its_own_receive_loop()
+        {
+            RecordingLoggerProvider logs = new();
+            TestConnection connection = new(logs)
+            {
+                SecondMessage = "hello"
+            };
+            IThunderPropagatorConnection api = connection;
+            connection.OnMessage = async (_, _) => await api.DisconnectAsync();
+
+            await api.ConnectAsync();
+            for (int i = 0; i < 300 && api.ConnectionState != ThunderPropagatorConnectionState.Closed; i++)
+                await Task.Delay(TimeSpan.FromMilliseconds(10));
+
+            Assert.Equal(ThunderPropagatorConnectionState.Closed, api.ConnectionState);
+        }
+
+        [Fact]
+        public async Task Disconnect_interrupts_the_error_backoff_delay()
+        {
+            RecordingLoggerProvider logs = new();
+            TestConnection connection = new(logs)
+            {
+                ThrowOnSubsequentReceive = true
+            };
+            IThunderPropagatorConnection api = connection;
+
+            await api.ConnectAsync();
+            for (int i = 0; i < 100 && connection.ReceiveCalls < 2; i++)
+                await Task.Delay(TimeSpan.FromMilliseconds(10));
+
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            await api.DisconnectAsync();
+            stopwatch.Stop();
+
+            Assert.Equal(ThunderPropagatorConnectionState.Closed, api.ConnectionState);
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), "disconnect should not wait for the 10 second retry delay");
         }
 
         [Fact]
