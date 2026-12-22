@@ -46,6 +46,7 @@ namespace ThunderPropagator.Clients.DotNet.Connections.InfiniteDataStream
 
         protected override void DisposeManagedResources()
         {
+            base.DisposeManagedResources();
             _httpClient.Dispose();
         }
     }

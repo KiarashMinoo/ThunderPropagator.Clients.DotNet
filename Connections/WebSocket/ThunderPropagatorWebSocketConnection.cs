@@ -64,6 +64,7 @@ namespace ThunderPropagator.Clients.DotNet.Connections.WebSocket
 
         protected override void DisposeManagedResources()
         {
+            base.DisposeManagedResources();
             _clientWebSocket.Dispose();
         }
     }
