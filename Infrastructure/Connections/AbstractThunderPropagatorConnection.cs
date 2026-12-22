@@ -87,7 +87,7 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
                 if (ConnectionState is ThunderPropagatorConnectionState.Closed or ThunderPropagatorConnectionState.Ready or ThunderPropagatorConnectionState.HasError)
                 {
                     ConnectionState = ThunderPropagatorConnectionState.Connecting;
-                    ManualResetEvent manualResetEvent = new(false);
+                    ManualResetEventSlim manualResetEvent = new(false);
 
                     using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(20));
@@ -96,6 +96,8 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
                     Task receiveLoopTask = Task.Run(async () =>
                     {
                         _currentReceiveLoopOwner.Value = this;
+                        try
+                        {
                         while (ConnectionState is ThunderPropagatorConnectionState.Connecting or ThunderPropagatorConnectionState.Open or ThunderPropagatorConnectionState.HasError)
                         {
                             CancellationTokenSource receivingCancellationTokenSource;
@@ -161,12 +163,20 @@ namespace ThunderPropagator.Clients.DotNet.Infrastructure.Connections
                                 receivingCancellationTokenSource.Dispose();
                             }
                         }
+                        }
+                        finally
+                        {
+                            // Unblock any pending ConnectAsync even when shutdown happened
+                            // before the receive loop could read its first message.
+                            manualResetEvent.Set();
+                        }
                     }, CancellationToken.None);
 
                     lock (_receivingGate)
                         _receiveLoopTask = receiveLoopTask;
 
-                    manualResetEvent.WaitOne();
+                    manualResetEvent.Wait();
+                    manualResetEvent.Dispose();
                 }
             }
             catch (Exception exception)
